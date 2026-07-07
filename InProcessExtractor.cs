@@ -108,6 +108,45 @@ namespace MSBuild.CompileCommands.Extractor
         }
 
         /// <summary>
+        /// Joins two-token flags that MSBuild emits space-separated — "/D" "MACRO", "/U" "MACRO",
+        /// or "/external:I" "&lt;path&gt;" — into the single-token form clang/cl.exe expect:
+        /// "/DMACRO", "/UMACRO", "/external:I&lt;path&gt;". A bare flag with no following value token
+        /// (or followed by another flag) is dropped, so stray "/D" tokens do not become "/D/D" or a
+        /// value-less define.
+        /// </summary>
+        internal static List<string> JoinSeparatedFlags(IReadOnlyList<string> args)
+        {
+            var result = new List<string>(args.Count);
+            for (int i = 0; i < args.Count; i++)
+            {
+                var arg = args[i];
+                var isSeparable =
+                    arg.Equals("/D", StringComparison.OrdinalIgnoreCase) ||
+                    arg.Equals("/U", StringComparison.OrdinalIgnoreCase) ||
+                    arg.Equals("/external:I", StringComparison.OrdinalIgnoreCase);
+
+                if (isSeparable)
+                {
+                    // Join only when the next token is a real value, not another flag.
+                    if (i + 1 < args.Count && !IsFlagToken(args[i + 1]))
+                    {
+                        result.Add(arg + args[i + 1]);
+                        i++; // consume the value token
+                    }
+                    // else: bare flag with no value -> drop it.
+                }
+                else
+                {
+                    result.Add(arg);
+                }
+            }
+            return result;
+        }
+
+        private static bool IsFlagToken(string token) =>
+            token.Length > 0 && (token[0] == '/' || token[0] == '-');
+
+        /// <summary>
         /// Replaces unresolved MSBuild fallback values (e.g., "VCInstallDir_170_is_not_defined")
         /// in compiler arguments with the correct resolved paths. Removes include path
         /// arguments that still contain unresolved placeholders after replacement.
@@ -766,22 +805,8 @@ namespace MSBuild.CompileCommands.Extractor
                 baseArgs.AddRange(tokens.Where(t => !t.StartsWith("%(")));
             }
 
-            // Merge two-arg /external:I flags into single token
-            var mergedArgs2 = new List<string>();
-            for (int i = 0; i < baseArgs.Count; i++)
-            {
-                if (i + 1 < baseArgs.Count &&
-                    baseArgs[i].Equals("/external:I", StringComparison.OrdinalIgnoreCase))
-                {
-                    mergedArgs2.Add($"/external:I{baseArgs[i + 1]}");
-                    i++;
-                }
-                else
-                {
-                    mergedArgs2.Add(baseArgs[i]);
-                }
-            }
-            baseArgs = mergedArgs2;
+            // Join two-token flags ("/D" "MACRO", "/external:I" "<path>", ...) into single tokens.
+            baseArgs = JoinSeparatedFlags(baseArgs);
 
             // Strip build-output flags
             baseArgs.RemoveAll(a =>
@@ -948,24 +973,8 @@ namespace MSBuild.CompileCommands.Extractor
                     baseArgs.Add($"/I{includePath}");
                 }
 
-                // Merge two-arg /external:I flags into single token.
-                // MSBuild emits "/external:I" "<path>" as separate tokens but
-                // cl.exe also accepts the concatenated form "/external:I<path>".
-                var mergedArgs = new List<string>();
-                for (int i = 0; i < baseArgs.Count; i++)
-                {
-                    if (i + 1 < baseArgs.Count &&
-                        baseArgs[i].Equals("/external:I", StringComparison.OrdinalIgnoreCase))
-                    {
-                        mergedArgs.Add($"/external:I{baseArgs[i + 1]}");
-                        i++; // skip next
-                    }
-                    else
-                    {
-                        mergedArgs.Add(baseArgs[i]);
-                    }
-                }
-                baseArgs = mergedArgs;
+                // Join two-token flags ("/D" "MACRO", "/external:I" "<path>", ...) into single tokens.
+                baseArgs = JoinSeparatedFlags(baseArgs);
 
                 // Strip build-output flags irrelevant for IntelliSense
                 baseArgs.RemoveAll(a =>

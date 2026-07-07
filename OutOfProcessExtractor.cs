@@ -735,24 +735,9 @@ namespace MSBuild.CompileCommands.Extractor
                 foreach (var p in appendIncludes)
                     baseArgs.Add($"/I{p}");
 
-                // Merge two-arg /external:I flags into single token.
-                // MSBuild emits "/external:I" "<path>" as separate tokens but
-                // cl.exe also accepts the concatenated form "/external:I<path>".
-                var mergedArgs = new List<string>();
-                for (int i = 0; i < baseArgs.Count; i++)
-                {
-                    if (i + 1 < baseArgs.Count &&
-                        baseArgs[i].Equals("/external:I", StringComparison.OrdinalIgnoreCase))
-                    {
-                        mergedArgs.Add($"/external:I{baseArgs[i + 1]}");
-                        i++; // skip next
-                    }
-                    else
-                    {
-                        mergedArgs.Add(baseArgs[i]);
-                    }
-                }
-                baseArgs = mergedArgs;
+                // Join two-token flags MSBuild emits space-separated ("/D" "MACRO",
+                // "/external:I" "<path>", ...) into the single-token form clang/cl.exe expect.
+                baseArgs = InProcessExtractor.JoinSeparatedFlags(baseArgs);
 
                 // Strip build-output flags irrelevant for IntelliSense
                 baseArgs.RemoveAll(a =>
@@ -1069,22 +1054,8 @@ namespace MSBuild.CompileCommands.Extractor
                 baseArgs.AddRange(tokens.Where(t => !t.StartsWith("%(")));
             }
 
-            // Merge two-arg /external:I flags into single token
-            var mergedArgs2 = new List<string>();
-            for (int i = 0; i < baseArgs.Count; i++)
-            {
-                if (i + 1 < baseArgs.Count &&
-                    baseArgs[i].Equals("/external:I", StringComparison.OrdinalIgnoreCase))
-                {
-                    mergedArgs2.Add($"/external:I{baseArgs[i + 1]}");
-                    i++;
-                }
-                else
-                {
-                    mergedArgs2.Add(baseArgs[i]);
-                }
-            }
-            baseArgs = mergedArgs2;
+            // Join two-token flags ("/D" "MACRO", "/external:I" "<path>", ...) into single tokens.
+            baseArgs = InProcessExtractor.JoinSeparatedFlags(baseArgs);
 
             // Strip build-output flags
             baseArgs.RemoveAll(a =>
