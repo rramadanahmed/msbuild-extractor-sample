@@ -146,6 +146,131 @@ namespace MSBuild.CompileCommands.Extractor
         private static bool IsFlagToken(string token) =>
             token.Length > 0 && (token[0] == '/' || token[0] == '-');
 
+        // Cache of compiler-path -> MSVC front-end version string (e.g. "19.42.34437").
+        private static readonly Dictionary<string, string?> _msCompatVersionCache =
+            new(StringComparer.OrdinalIgnoreCase);
+        private static readonly object _msCompatVersionLock = new();
+
+        /// <summary>
+        /// Probes an MSVC cl.exe for its front-end version (the "Version 19.xx.xxxxx" banner it
+        /// prints when run with no arguments) so it can be emitted as
+        /// <c>-fms-compatibility-version=</c>. This pins clangd's emulated <c>_MSC_VER</c> to the
+        /// toolset the project actually builds with, instead of whatever newer VS install clangd
+        /// auto-detects. Returns null for non-cl compilers or if probing fails. Cached per path.
+        /// </summary>
+        internal static string? TryGetMsCompatibilityVersion(string? compilerPath)
+        {
+            if (string.IsNullOrEmpty(compilerPath))
+                return null;
+            if (!Path.GetFileName(compilerPath).Equals("cl.exe", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            lock (_msCompatVersionLock)
+            {
+                if (_msCompatVersionCache.TryGetValue(compilerPath, out var cached))
+                    return cached;
+
+                string? version = null;
+                try
+                {
+                    if (File.Exists(compilerPath))
+                    {
+                        var psi = new System.Diagnostics.ProcessStartInfo
+                        {
+                            FileName = compilerPath,
+                            RedirectStandardError = true,
+                            RedirectStandardOutput = true,
+                            UseShellExecute = false,
+                            CreateNoWindow = true,
+                            WorkingDirectory = Path.GetDirectoryName(compilerPath) ?? Environment.CurrentDirectory
+                        };
+                        using var proc = System.Diagnostics.Process.Start(psi);
+                        if (proc != null)
+                        {
+                            // Banner goes to stderr; read both to be safe.
+                            var banner = proc.StandardError.ReadToEnd() + proc.StandardOutput.ReadToEnd();
+                            proc.WaitForExit(10000);
+                            // e.g. "Microsoft (R) C/C++ Optimizing Compiler Version 19.42.34437 for x64"
+                            var m = Regex.Match(banner, @"Version\s+(\d+\.\d+\.\d+)");
+                            if (m.Success)
+                                version = m.Groups[1].Value;
+                        }
+                    }
+                }
+                catch { version = null; }
+
+                _msCompatVersionCache[compilerPath] = version;
+                return version;
+            }
+        }
+
+        // Substrings that uniquely identify VC / Windows SDK / .NET FX toolchain include dirs.
+        private static readonly string[] _toolchainIncludeMarkers =
+        {
+            "VisualCppTools",
+            @"\VC\Tools\MSVC\",
+            @"\VC\Auxiliary\",
+            "WindowsSdk",
+            @"Windows Kits\",
+            "NETFXSDK",
+        };
+
+        private static bool IsToolchainIncludePath(string path) =>
+            _toolchainIncludeMarkers.Any(m => path.Contains(m, StringComparison.OrdinalIgnoreCase));
+
+        /// <summary>
+        /// Applies clangd-specific toolchain fixups to a finished argument list whose first element
+        /// is the compiler path:
+        /// <list type="number">
+        /// <item>Inserts <c>-fms-compatibility-version=&lt;ver&gt;</c> derived from the compiler in
+        /// arg[0], pinning clangd's emulated <c>_MSC_VER</c> to the real toolset.</item>
+        /// <item>Rewrites toolchain include dirs (<c>/I&lt;vc-or-sdk-path&gt;</c>) to
+        /// <c>/imsvc &lt;path&gt;</c> so clangd treats them as authoritative system includes and
+        /// suppresses their diagnostics, instead of falling back to an auto-detected newer VS.</item>
+        /// </list>
+        /// Project include dirs and all other flags are left untouched.
+        /// </summary>
+        internal static List<string> ApplyClangdToolchainFixups(IReadOnlyList<string> args)
+        {
+            var result = new List<string>(args.Count + 1);
+            if (args.Count == 0)
+                return result;
+
+            // 1. Pin _MSC_VER to the compiler in arg[0].
+            result.Add(args[0]);
+            var alreadyHasFms = args.Any(a =>
+                a.StartsWith("-fms-compatibility-version", StringComparison.OrdinalIgnoreCase) ||
+                a.StartsWith("-fmsc-version", StringComparison.OrdinalIgnoreCase));
+            if (!alreadyHasFms)
+            {
+                var msVer = TryGetMsCompatibilityVersion(args[0]);
+                if (msVer != null)
+                    result.Add($"-fms-compatibility-version={msVer}");
+            }
+
+            // 2. Route toolchain includes through /imsvc (leave placeholder paths as /I so the
+            //    fallback-path sanitizer can drop them cleanly as a single token).
+            for (int i = 1; i < args.Count; i++)
+            {
+                var arg = args[i];
+                if (arg.Length > 2 &&
+                    (arg.StartsWith("/I", StringComparison.Ordinal) || arg.StartsWith("-I", StringComparison.Ordinal)))
+                {
+                    var path = arg.Substring(2);
+                    if (IsToolchainIncludePath(path) &&
+                        !path.Contains("_is_not_defined", StringComparison.OrdinalIgnoreCase) &&
+                        !path.Contains("_is not_defined", StringComparison.OrdinalIgnoreCase))
+                    {
+                        result.Add("/imsvc");
+                        result.Add(path);
+                        continue;
+                    }
+                }
+                result.Add(arg);
+            }
+            return result;
+        }
+
         /// <summary>
         /// Replaces unresolved MSBuild fallback values (e.g., "VCInstallDir_170_is_not_defined")
         /// in compiler arguments with the correct resolved paths. Removes include path
@@ -808,6 +933,9 @@ namespace MSBuild.CompileCommands.Extractor
             // Join two-token flags ("/D" "MACRO", "/external:I" "<path>", ...) into single tokens.
             baseArgs = JoinSeparatedFlags(baseArgs);
 
+            // Pin _MSC_VER and route toolchain includes through /imsvc for clangd.
+            baseArgs = ApplyClangdToolchainFixups(baseArgs);
+
             // Strip build-output flags
             baseArgs.RemoveAll(a =>
                 a.StartsWith("/Fo", StringComparison.OrdinalIgnoreCase) ||
@@ -975,6 +1103,9 @@ namespace MSBuild.CompileCommands.Extractor
 
                 // Join two-token flags ("/D" "MACRO", "/external:I" "<path>", ...) into single tokens.
                 baseArgs = JoinSeparatedFlags(baseArgs);
+
+                // Pin _MSC_VER and route toolchain includes through /imsvc for clangd.
+                baseArgs = ApplyClangdToolchainFixups(baseArgs);
 
                 // Strip build-output flags irrelevant for IntelliSense
                 baseArgs.RemoveAll(a =>

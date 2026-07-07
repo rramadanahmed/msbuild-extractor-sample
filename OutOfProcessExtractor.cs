@@ -739,6 +739,9 @@ namespace MSBuild.CompileCommands.Extractor
                 // "/external:I" "<path>", ...) into the single-token form clang/cl.exe expect.
                 baseArgs = InProcessExtractor.JoinSeparatedFlags(baseArgs);
 
+                // Pin _MSC_VER and route toolchain includes through /imsvc for clangd.
+                baseArgs = InProcessExtractor.ApplyClangdToolchainFixups(baseArgs);
+
                 // Strip build-output flags irrelevant for IntelliSense
                 baseArgs.RemoveAll(a =>
                     a.StartsWith("/Fo", StringComparison.OrdinalIgnoreCase) ||
@@ -1056,6 +1059,9 @@ namespace MSBuild.CompileCommands.Extractor
 
             // Join two-token flags ("/D" "MACRO", "/external:I" "<path>", ...) into single tokens.
             baseArgs = InProcessExtractor.JoinSeparatedFlags(baseArgs);
+
+            // Pin _MSC_VER and route toolchain includes through /imsvc for clangd.
+            baseArgs = InProcessExtractor.ApplyClangdToolchainFixups(baseArgs);
 
             // Strip build-output flags
             baseArgs.RemoveAll(a =>
