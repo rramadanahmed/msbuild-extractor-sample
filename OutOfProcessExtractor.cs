@@ -168,6 +168,37 @@ namespace MSBuild.CompileCommands.Extractor
             return null;
         }
 
+        private string? GetMsBuildExtensionsPath()
+        {
+            if (string.IsNullOrWhiteSpace(_vcTargetsPath))
+                return null;
+
+            try
+            {
+                // VCTargetsPath conventionally has the shape
+                // <MSBuildExtensionsPath>\Microsoft\VC\vNNN. When a caller pins
+                // package-based VC targets, use the matching extensions root rather
+                // than an unrelated value inherited from the dotnet host.
+                var vcTargetsDirectory = new DirectoryInfo(Path.GetFullPath(_vcTargetsPath.TrimEnd('\\', '/')));
+                var vcDirectory = vcTargetsDirectory.Parent;
+                var microsoftDirectory = vcDirectory?.Parent;
+                var extensionsDirectory = microsoftDirectory?.Parent;
+                if (vcDirectory == null || microsoftDirectory == null || extensionsDirectory == null ||
+                    !vcDirectory.Name.Equals("VC", StringComparison.OrdinalIgnoreCase) ||
+                    !microsoftDirectory.Name.Equals("Microsoft", StringComparison.OrdinalIgnoreCase) ||
+                    !extensionsDirectory.Exists)
+                {
+                    return null;
+                }
+
+                return extensionsDirectory.FullName;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         public List<CompileCommand> ExtractCompileCommands()
         {
             var entries = GetClCommandLines();
@@ -424,6 +455,18 @@ namespace MSBuild.CompileCommands.Extractor
                 {
                     startInfo.Environment[varName] = "";
                 }
+            }
+
+            // Clearing SDK-host variables prevents a framework MSBuild process from
+            // loading the dotnet SDK's targets. Package-based MSBuild distributions,
+            // however, still need their own extension root for imports such as
+            // $(MSBuildExtensionsPath)\..\Environment.props. Restore the root that is
+            // unambiguously identified by an explicit --vc-targets-path.
+            var msbuildExtensionsPath = GetMsBuildExtensionsPath();
+            if (msbuildExtensionsPath != null)
+            {
+                startInfo.Environment["MSBuildExtensionsPath"] = msbuildExtensionsPath;
+                startInfo.Environment["MSBuildExtensionsPath32"] = msbuildExtensionsPath;
             }
 
             // Set environment variables for non-.cmd cases
