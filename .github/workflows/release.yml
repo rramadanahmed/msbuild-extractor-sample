@@ -2,6 +2,8 @@ name: Build and Release
 
 on:
   push:
+    branches:
+      - 'users/ramadanahmed/dirs-proj'
     tags:
       - 'v*'
   workflow_dispatch:
@@ -33,15 +35,38 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF -eq 'refs/heads/users/ramadanahmed/dirs-proj') {
+            $shortSha = $env:GITHUB_SHA.Substring(0, 12)
+            $v = "0.0.0-dirs-proj.$shortSha"
+            $releaseTag = "dirs-proj-$env:GITHUB_SHA"
+            $releaseName = "dirs-proj $shortSha"
+            $assetName = 'msbuild-extractor-sample-dirs-proj-win-x64.zip'
+            $prerelease = 'true'
+            $makeLatest = 'false'
+          } elseif ($env:GITHUB_REF -like 'refs/tags/v*') {
             $v = $env:GITHUB_REF -replace '^refs/tags/v',''
+            $releaseTag = "v$v"
+            $releaseName = "v$v"
+            $assetName = "msbuild-extractor-sample-v$v-$env:RUNTIME.zip"
+            $prerelease = 'false'
+            $makeLatest = 'true'
           } else {
             $v = '${{ inputs.version }}'
+            $releaseTag = "v$v"
+            $releaseName = "v$v"
+            $assetName = "msbuild-extractor-sample-v$v-$env:RUNTIME.zip"
+            $prerelease = 'false'
+            $makeLatest = 'true'
           }
           if ([string]::IsNullOrWhiteSpace($v)) { throw "Version not resolved" }
           "VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_TAG=$releaseTag" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_NAME=$releaseName" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ASSET_NAME=$assetName" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "IS_PRERELEASE=$prerelease" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "MAKE_LATEST=$makeLatest" | Out-File -FilePath $env:GITHUB_ENV -Append
           "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "Releasing version: $v"
+          Write-Host "Releasing version $v as $releaseTag"
 
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
@@ -69,20 +94,21 @@ jobs:
       - name: Package zip
         shell: pwsh
         run: |
-          $zip = "msbuild-extractor-sample-v$env:VERSION-$env:RUNTIME.zip"
-          Compress-Archive -Path "publish\$env:RUNTIME\*" -DestinationPath $zip -Force
-          "ZIP_PATH=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Compress-Archive -Path "publish\$env:RUNTIME\*" -DestinationPath $env:ASSET_NAME -Force
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ env.VERSION }}
-          name: v${{ env.VERSION }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ env.RELEASE_NAME }}
+          prerelease: ${{ env.IS_PRERELEASE }}
+          make_latest: ${{ env.MAKE_LATEST }}
           body: |
             Automated release built from `${{ github.sha }}`.
 
             Artifact: self-contained single-file executable for `${{ env.RUNTIME }}` (no .NET runtime required on target machine).
           files: |
-            ${{ env.ZIP_PATH }}
+            ${{ env.ASSET_NAME }}
             publish/${{ env.RUNTIME }}/msbuild-extractor-sample.exe
           fail_on_unmatched_files: true
